@@ -1,0 +1,620 @@
+name: Build Levi Chess Offline APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Create project
+        shell: bash
+        run: |
+          rm -rf app
+          P=app/src/main/java/com/levichess/app
+          mkdir -p $P app/src/main/res/drawable-nodpi
+          if [ -f bg.jpg ]; then cp bg.jpg app/src/main/res/drawable-nodpi/bg.jpg; fi
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "LeviChess"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.levichess.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.levichess.app"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 4
+                  versionName = "2.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <application android:label="Levi Chess"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="chess training overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $P/Chess.kt <<'EOF'
+          package com.levichess.app
+
+          data class Move(val from: Int, val to: Int)
+
+          class Pos(val b: CharArray, val white: Boolean, val castle: Int, val ep: Int) {
+              companion object {
+                  fun start() = Pos(("rnbqkbnr" + "p".repeat(8) + ".".repeat(32) +
+                      "P".repeat(8) + "RNBQKBNR").toCharArray(), true, 15, -1)
+                  val KN = listOf(1 to 2, 2 to 1, -1 to 2, -2 to 1, 1 to -2, 2 to -1, -1 to -2, -2 to -1)
+                  val DG = listOf(1 to 1, 1 to -1, -1 to 1, -1 to -1)
+                  val ST = listOf(1 to 0, -1 to 0, 0 to 1, 0 to -1)
+              }
+
+              private fun sq(r: Int, c: Int) = if (r in 0..7 && c in 0..7) r * 8 + c else -1
+              private fun own(p: Char, w: Boolean) = p != '.' && p.isUpperCase() == w
+
+              fun attacked(s: Int, w: Boolean, bd: CharArray = b): Boolean {
+                  val r = s / 8
+                  val c = s % 8
+                  fun has(dr: Int, dc: Int, t: Char): Boolean {
+                      val x = sq(r + dr, c + dc)
+                      return x >= 0 && own(bd[x], w) && bd[x].lowercaseChar() == t
+                  }
+                  val d = if (w) 1 else -1
+                  if (has(d, 1, 'p') || has(d, -1, 'p')) return true
+                  if (KN.any { has(it.first, it.second, 'n') }) return true
+                  if ((DG + ST).any { has(it.first, it.second, 'k') }) return true
+                  for ((dirs, t) in listOf(DG to 'b', ST to 'r')) for ((dr, dc) in dirs) {
+                      var i = 1
+                      while (true) {
+                          val x = sq(r + dr * i, c + dc * i)
+                          if (x < 0) break
+                          if (bd[x] != '.') {
+                              val k = bd[x].lowercaseChar()
+                              if (own(bd[x], w) && (k == t || k == 'q')) return true
+                              break
+                          }
+                          i++
+                      }
+                  }
+                  return false
+              }
+
+              fun inCheck(w: Boolean = white, bd: CharArray = b) =
+                  attacked(bd.indexOf(if (w) 'K' else 'k'), !w, bd)
+
+              fun moves(): List<Move> {
+                  val out = ArrayList<Move>(48)
+                  for (s in 0..63) {
+                      val p = b[s]
+                      if (!own(p, white)) continue
+                      val r = s / 8
+                      val c = s % 8
+                      fun add(t: Int) { if (t >= 0 && !own(b[t], white)) out.add(Move(s, t)) }
+                      fun slide(dirs: List<Pair<Int, Int>>) {
+                          for ((dr, dc) in dirs) {
+                              var i = 1
+                              while (true) {
+                                  val t = sq(r + dr * i, c + dc * i)
+                                  if (t < 0) break
+                                  add(t)
+                                  if (b[t] != '.') break
+                                  i++
+                              }
+                          }
+                      }
+                      when (p.lowercaseChar()) {
+                          'p' -> {
+                              val d = if (white) -1 else 1
+                              val one = sq(r + d, c)
+                              if (one >= 0 && b[one] == '.') {
+                                  out.add(Move(s, one))
+                                  if (r == (if (white) 6 else 1) && b[one + d * 8] == '.')
+                                      out.add(Move(s, one + d * 8))
+                              }
+                              for (dc in listOf(-1, 1)) {
+                                  val t = sq(r + d, c + dc)
+                                  if (t >= 0 && (t == ep || own(b[t], !white))) out.add(Move(s, t))
+                              }
+                          }
+                          'n' -> KN.forEach { add(sq(r + it.first, c + it.second)) }
+                          'b' -> slide(DG)
+                          'r' -> slide(ST)
+                          'q' -> slide(DG + ST)
+                          'k' -> {
+                              (DG + ST).forEach { add(sq(r + it.first, c + it.second)) }
+                              val home = if (white) 60 else 4
+                              val bit = if (white) 1 else 4
+                              if (s == home && !inCheck()) {
+                                  if (castle and bit != 0 && b[s + 1] == '.' && b[s + 2] == '.' &&
+                                      !attacked(s + 1, !white)) out.add(Move(s, s + 2))
+                                  if (castle and (bit * 2) != 0 && b[s - 1] == '.' && b[s - 2] == '.' &&
+                                      b[s - 3] == '.' && !attacked(s - 1, !white)) out.add(Move(s, s - 2))
+                              }
+                          }
+                      }
+                  }
+                  return out.filter { !inCheck(white, play(it).b) }
+              }
+
+              fun play(m: Move): Pos {
+                  val n = b.copyOf()
+                  val p = n[m.from]
+                  n[m.to] = p
+                  n[m.from] = '.'
+                  var newEp = -1
+                  if (p.lowercaseChar() == 'p') {
+                      if (m.to == ep) n[m.to + if (white) 8 else -8] = '.'
+                      if (Math.abs(m.to - m.from) == 16) newEp = (m.to + m.from) / 2
+                      if (m.to < 8 || m.to > 55) n[m.to] = if (white) 'Q' else 'q'
+                  }
+                  if (p.lowercaseChar() == 'k' && Math.abs(m.to - m.from) == 2) {
+                      val rf = if (m.to > m.from) m.from + 3 else m.from - 4
+                      n[(m.from + m.to) / 2] = n[rf]
+                      n[rf] = '.'
+                  }
+                  var cs = castle
+                  for (x in listOf(m.from, m.to)) cs = cs and when (x) {
+                      60 -> 12; 63 -> 14; 56 -> 13; 4 -> 3; 7 -> 11; 0 -> 7; else -> 15
+                  }
+                  return Pos(n, !white, cs, newEp)
+              }
+          }
+
+          class Engine(private val stop: () -> Boolean) {
+              private var deadline = 0L
+              private val memory = HashMap<String, Move>()
+              var depthDone = 0
+              private fun value(p: Char) = when (p.lowercaseChar()) {
+                  'p' -> 100; 'n' -> 320; 'b' -> 330; 'r' -> 500; 'q' -> 900; else -> 0
+              }
+
+              private fun eval(x: Pos): Int {
+                  var s = 0
+                  val queens = x.b.any { it == 'q' || it == 'Q' }
+                  for (i in 0..63) {
+                      val p = x.b[i]
+                      if (p == '.') continue
+                      val w = p.isUpperCase()
+                      val center = 6 - (Math.abs(2 * (i / 8) - 7) + Math.abs(2 * (i % 8) - 7)) / 2
+                      val bonus = when (p.lowercaseChar()) {
+                          'p' -> (if (w) 6 - i / 8 else i / 8 - 1) * 5 + center * 3
+                          'n', 'b' -> center * 8
+                          'k' -> if (queens) -center * 10 else center * 8
+                          else -> center * 2
+                      }
+                      s += (value(p) + bonus) * if (w) 1 else -1
+                  }
+                  return if (x.white) s else -s
+              }
+
+              private fun order(x: Pos, l: List<Move>) =
+                  l.sortedByDescending { value(x.b[it.to]) * 10 - value(x.b[it.from]) / 10 }
+
+              private class Timeout : RuntimeException()
+
+              private fun search(x: Pos, depth: Int, alpha: Int, beta: Int, ply: Int): Int {
+                  if (stop() || System.currentTimeMillis() > deadline) throw Timeout()
+                  var a = alpha
+                  val all = x.moves()
+                  val check = x.inCheck()
+                  if (all.isEmpty()) return if (check) -100000 + ply else 0
+                  val d = if (check && ply < 10) depth + 1 else depth
+                  val quiet = d <= 0
+                  if (quiet) {
+                      val e = eval(x)
+                      if (e >= beta || ply > 14) return e
+                      a = maxOf(a, e)
+                  }
+                  val key = String(x.b) + x.white + x.castle + "," + x.ep
+                  var list = order(x, if (quiet) all.filter { x.b[it.to] != '.' } else all)
+                  memory[key]?.let { m -> if (m in list) list = listOf(m) + (list - m) }
+                  for (m in list) {
+                      val v = -search(x.play(m), d - 1, -beta, -a, ply + 1)
+                      if (v >= beta) {
+                          if (memory.size < 100000) memory[key] = m
+                          return v
+                      }
+                      if (v > a) {
+                          a = v
+                          if (memory.size < 100000) memory[key] = m
+                      }
+                  }
+                  return a
+              }
+
+              fun best(x: Pos, ms: Long): List<Pair<Move, Int>> {
+                  deadline = System.currentTimeMillis() + ms
+                  var moves = order(x, x.moves())
+                  var result = moves.take(1).map { it to 0 }
+                  try {
+                      for (depth in 1..30) {
+                          val scores = ArrayList<Pair<Move, Int>>()
+                          for (m in moves) {
+                              val floor = scores.map { it.second }.sortedDescending().getOrElse(2) { -200000 }
+                              scores.add(m to -search(x.play(m), depth - 1, -200000, -floor + 1, 1))
+                          }
+                          val sorted = scores.sortedByDescending { it.second }
+                          moves = sorted.map { it.first }
+                          result = sorted.take(3)
+                          depthDone = depth
+                      }
+                  } catch (e: Timeout) {
+                  }
+                  return result
+              }
+          }
+          EOF
+                    cat > $P/BoardView.kt <<'EOF'
+          package com.levichess.app
+
+          import android.content.Context
+          import android.graphics.*
+          import android.view.MotionEvent
+          import android.view.View
+          import kotlin.concurrent.thread
+
+          class BoardView(c: Context, val status: (String) -> Unit) : View(c) {
+              private val history = arrayListOf(Pos.start())
+              private var selected = -1
+              private var tips = listOf<Pair<Move, Int>>()
+              @Volatile private var job = 0
+              private var level = 1
+              private val times = longArrayOf(1000, 4000, 10000)
+              private var flipped = false
+              private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              init { analyse() }
+
+              private fun name(s: Int) = "${'a' + s % 8}${8 - s / 8}"
+              private fun view(s: Int) = if (flipped) 63 - s else s
+
+              fun undo() { if (history.size > 1) { history.removeAt(history.lastIndex); analyse() } }
+              fun reset() { history.clear(); history.add(Pos.start()); analyse() }
+              fun strength(): String {
+                  level = (level + 1) % 3
+                  analyse()
+                  return listOf("سريع", "قوي", "أقوى")[level]
+              }
+              fun setSide(white: Boolean) { flipped = !white; reset() }
+              fun flip() { flipped = !flipped; invalidate() }
+
+              private fun analyse() {
+                  val pos = history.last()
+                  val id = ++job
+                  selected = -1
+                  tips = emptyList()
+                  status("يفكر...")
+                  invalidate()
+                  thread {
+                      val engine = Engine { id != job }
+                      val res = engine.best(pos, times[level])
+                      post {
+                          if (id != job) return@post
+                          tips = res
+                          status(if (res.isEmpty()) {
+                              if (pos.inCheck()) "كش مات" else "تعادل"
+                          } else {
+                              (if (pos.white) "دور الأبيض" else "دور الأسود") + "  عمق " + engine.depthDone + "\n" +
+                              res.mapIndexed { i, t ->
+                                  "${i + 1}) ${name(t.first.from)} ← ${name(t.first.to)}".replace("←", "-") +
+                                  "  (%+.2f)".format(t.second / 100.0)
+                              }.joinToString("\n")
+                          })
+                          invalidate()
+                      }
+                  }
+              }
+
+              override fun onMeasure(w: Int, h: Int) {
+                  val s = MeasureSpec.getSize(w)
+                  setMeasuredDimension(s, s)
+              }
+
+              override fun onTouchEvent(e: MotionEvent): Boolean {
+                  if (e.action != MotionEvent.ACTION_UP) return true
+                  val cell = width / 8f
+                  val col = (e.x / cell).toInt().coerceIn(0, 7)
+                  val row = (e.y / cell).toInt().coerceIn(0, 7)
+                  val s = view(row * 8 + col)
+                  val pos = history.last()
+                  val move = pos.moves().find { it.from == selected && it.to == s }
+                  if (move != null) {
+                      history.add(pos.play(move))
+                      analyse()
+                  } else {
+                      selected = s
+                      invalidate()
+                  }
+                  return true
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val cell = width / 8f
+                  val pos = history.last()
+                  fun x(s: Int) = (view(s) % 8 + 0.5f) * cell
+                  fun y(s: Int) = (view(s) / 8 + 0.5f) * cell
+                  val targets = pos.moves().filter { it.from == selected }.map { it.to }
+                  paint.textAlign = Paint.Align.CENTER
+                  paint.textSize = cell * 0.8f
+                  for (s in 0..63) {
+                      paint.style = Paint.Style.FILL
+                      paint.color = if (s == selected) Color.rgb(110, 190, 90)
+                          else if ((s / 8 + s % 8) % 2 == 0) Color.rgb(240, 217, 181)
+                          else Color.rgb(181, 136, 99)
+                      canvas.drawRect(x(s) - cell / 2, y(s) - cell / 2, x(s) + cell / 2, y(s) + cell / 2, paint)
+                      val p = pos.b[s]
+                      if (p != '.') {
+                          val g = "♚♛♜♝♞♟"["kqrbnp".indexOf(p.lowercaseChar())].toString() + "\uFE0E"
+                          paint.color = if (p.isUpperCase()) Color.WHITE else Color.BLACK
+                          canvas.drawText(g, x(s), y(s) + cell * 0.28f, paint)
+                          if (p.isUpperCase()) {
+                              paint.style = Paint.Style.STROKE
+                              paint.strokeWidth = 2f
+                              paint.color = Color.BLACK
+                              canvas.drawText(g, x(s), y(s) + cell * 0.28f, paint)
+                              paint.style = Paint.Style.FILL
+                          }
+                      }
+                      if (s in targets) {
+                          paint.color = Color.argb(150, 40, 120, 40)
+                          canvas.drawCircle(x(s), y(s), cell * 0.15f, paint)
+                      }
+                  }
+                  val m = tips.firstOrNull()?.first ?: return
+                  paint.color = Color.argb(190, 30, 200, 60)
+                  paint.style = Paint.Style.STROKE
+                  paint.strokeWidth = cell * 0.18f
+                  canvas.drawLine(x(m.from), y(m.from), x(m.to), y(m.to), paint)
+                  paint.style = Paint.Style.FILL
+                  canvas.drawCircle(x(m.to), y(m.to), cell * 0.22f, paint)
+              }
+          }
+          EOF
+
+          cat > $P/OverlayService.kt <<'EOF'
+          package com.levichess.app
+
+          import android.app.*
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.os.IBinder
+          import android.view.*
+          import android.widget.*
+
+          class OverlayService : Service() {
+              private var panel: LinearLayout? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  getSystemService(NotificationManager::class.java).createNotificationChannel(
+                      NotificationChannel("levi", "Levi Chess", NotificationManager.IMPORTANCE_LOW))
+                  startForeground(1, Notification.Builder(this, "levi")
+                      .setContentTitle("Levi Chess")
+                      .setSmallIcon(android.R.drawable.ic_menu_view).build())
+                  if (panel == null) show()
+                  return START_NOT_STICKY
+              }
+
+              private fun show() {
+                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val m = resources.displayMetrics
+                  val size = (minOf(m.widthPixels, m.heightPixels) * 0.6f).toInt()
+                  val lp = WindowManager.LayoutParams(size, -2,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.START; y = 100 }
+
+                  fun label(t: String) = TextView(this).apply {
+                      text = t
+                      setTextColor(Color.WHITE)
+                      textSize = 11f
+                      setShadowLayer(6f, 0f, 0f, Color.BLACK)
+                      gravity = Gravity.CENTER
+                      setPadding(8, 14, 8, 14)
+                  }
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.rgb(20, 18, 34))
+                      val bg = resources.getIdentifier("bg", "drawable", packageName)
+                      if (bg != 0) setBackgroundResource(bg)
+                  }
+                  val title = label("♟ Levi Chess  (اسحب من هنا)")
+                  title.setTextColor(Color.rgb(255, 205, 90))
+                  val info = label("")
+                  val board = BoardView(this) { info.text = it }
+                  val bar = LinearLayout(this)
+                  val choose = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val game = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      visibility = View.GONE
+                  }
+
+                  fun button(t: String, act: () -> Unit) {
+                      bar.addView(label(t).apply { setOnClickListener { act() } },
+                          LinearLayout.LayoutParams(0, -2, 1f))
+                  }
+                  button("تراجع") { board.undo() }
+                  button("جديد") {
+                      board.reset()
+                      game.visibility = View.GONE
+                      choose.visibility = View.VISIBLE
+                  }
+                  button("قلب") { board.flip() }
+                  button("تصغير") {
+                      val hide = board.visibility == View.VISIBLE
+                      board.visibility = if (hide) View.GONE else View.VISIBLE
+                      info.visibility = board.visibility
+                  }
+                  val power = label("قوي")
+                  power.setOnClickListener { power.text = board.strength() }
+                  bar.addView(power, LinearLayout.LayoutParams(0, -2, 1f))
+                  button("إغلاق") { stopSelf() }
+
+                  var sx = 0
+                  var sy = 0
+                  var tx = 0f
+                  var ty = 0f
+                  title.setOnTouchListener { _, e ->
+                      if (e.action == MotionEvent.ACTION_DOWN) {
+                          sx = lp.x; sy = lp.y; tx = e.rawX; ty = e.rawY
+                      } else if (e.action == MotionEvent.ACTION_MOVE) {
+                          lp.x = sx + (e.rawX - tx).toInt()
+                          lp.y = sy + (e.rawY - ty).toInt()
+                          wm.updateViewLayout(root, lp)
+                      }
+                      true
+                  }
+
+                  val handle = label("⤡ اسحب هنا للتكبير والتصغير")
+                  val widest = minOf(m.widthPixels, m.heightPixels)
+                  var startW = 0
+                  var downX = 0f
+                  var downY = 0f
+                  handle.setOnTouchListener { _, e ->
+                      if (e.action == MotionEvent.ACTION_DOWN) {
+                          startW = lp.width; downX = e.rawX; downY = e.rawY
+                      } else if (e.action == MotionEvent.ACTION_MOVE) {
+                          val delta = ((e.rawX - downX) + (e.rawY - downY)) / 2
+                          lp.width = (startW + delta).toInt().coerceIn((widest * 0.35f).toInt(), widest)
+                          wm.updateViewLayout(root, lp)
+                      }
+                      true
+                  }
+
+                  choose.addView(label("اختر لونك (الأبيض يبدأ أولاً)"))
+                  for (white in listOf(true, false)) {
+                      choose.addView(label(if (white) "♔ أنا الأبيض، أنا أبدأ" else "♚ أنا الأسود، الخصم يبدأ").apply {
+                          textSize = 16f
+                          setPadding(8, 40, 8, 40)
+                          setOnClickListener {
+                              board.setSide(white)
+                              choose.visibility = View.GONE
+                              game.visibility = View.VISIBLE
+                          }
+                      })
+                  }
+                  listOf(board, info, bar).forEach { game.addView(it) }
+                  listOf(title, choose, game, handle).forEach { root.addView(it) }
+                  wm.addView(root, lp)
+                  panel = root
+              }
+
+              override fun onDestroy() {
+                  panel?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }
+                  panel = null
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > $P/MainActivity.kt <<'EOF'
+          package com.levichess.app
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val page = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                      setPadding(50, 50, 50, 120)
+                      val bg = resources.getIdentifier("bg", "drawable", packageName)
+                      if (bg != 0) setBackgroundResource(bg)
+                  }
+                  page.addView(android.widget.TextView(this).apply {
+                      text = "LEVI CHESS\nليفاي شطرنج"
+                      textSize = 30f
+                      gravity = Gravity.CENTER
+                      setTextColor(android.graphics.Color.rgb(255, 205, 90))
+                      setShadowLayer(12f, 0f, 0f, android.graphics.Color.BLACK)
+                      setPadding(0, 0, 0, 40)
+                  })
+                  page.addView(Button(this).apply {
+                      text = "تشغيل النافذة العائمة"
+                      setOnClickListener {
+                          if (Settings.canDrawOverlays(context)) {
+                              startForegroundService(Intent(context, OverlayService::class.java))
+                          } else {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:$packageName")))
+                          }
+                      }
+                  })
+                  setContentView(page)
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LeviChess-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
